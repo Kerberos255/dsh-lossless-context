@@ -27,6 +27,7 @@
     "locale/",
     "cordis.patch.yml",
     "README.md",
+    "README.en.md",
     "config.example.json",
     "config.js",
     "client.js"

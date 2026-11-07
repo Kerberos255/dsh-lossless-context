@@ -8,7 +8,7 @@ Historical behavior notes moved out of README so the entry points do not need ed
 - **Idle precomputation:** can prepare leaves during native maintenance, with cancellation and bounded cache; a later compaction reuses matching leaves when possible.
 - **Bounded summary output retries:** may enlarge output budgets after recognized truncation without committing incomplete results.
 
-See Git history for exact versions and commits. For current configuration, read [README.md](README.md) / [简体中文](README.zh-CN.md).
+See Git history for exact versions and commits. For current configuration, read [简体中文](README.md) / [English](README.en.md).
 
 ## Unreleased · project/task memory and editable prompts
 
