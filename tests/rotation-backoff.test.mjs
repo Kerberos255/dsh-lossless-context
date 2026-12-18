@@ -47,3 +47,13 @@ test('cooldown expires, then next normal idle turn retries with 10-minute backof
   again.close();
  }finally{h.close()}
 });
+
+test('rotation failure records stable diagnostic code, not raw exception text',async()=>{
+ const h=setup();try{
+  const service=installAutoRotation(h.ctx,{value:h.conf});await h.next();
+  const failure=h.records.find(row=>row[2]==='rotation.failed');
+  assert.ok(failure);assert.equal(failure[3].code,'ETIMEDOUT');
+  assert.equal(failure[3].state,'failed');assert.equal(failure[3].count,1);
+  assert.equal(failure[3].reason,undefined);service.close();
+ }finally{h.close();}
+});

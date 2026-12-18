@@ -28,7 +28,7 @@ function harness(overrides={}){
   async observeSession(sessionId){return{header:{id:sessionId,cwd,agentPreset:'agent'},projections:{values:{agentPreset:'agent'}},events:[{seq}], [Symbol.dispose](){} };},
   async listSessions(){return[];}
  };
- const services={channelCore:core,memoryDreaming:dream,sessionQuery:query,sessionProjections:{stateOf(){return'agent';}},agents:{get(){return{status:'idle',inbox:{hasPending(){return false;}}};}}};
+ const services={channelCore:core,memoryDreaming:dream,sessionQuery:query,sessionProjections:{stateOf(){return'agent';}},agents:{get(){return{status:'idle',inbox:{hasPending:overrides.inboxPending??false}};}}};
  const ctx={get(name){return services[name];}};
  return{cwd,session,ctx,core,dream,get created(){return created;},get switched(){return switched;},get calls(){return calls;},
   close(){fs.rmSync(cwd,{force:true,recursive:true})}};
@@ -81,5 +81,49 @@ test('new events during Dream stop any switch',async()=>{
  try{
   await assert.rejects(rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100}),/发生了变化/);
   assert.equal(h.calls,1);assert.equal(h.created,0);assert.equal(h.switched,0);
+ }finally{h.close();}
+});
+
+test('rotation diagnostic codes cover known gates without logging raw messages',async()=>{
+ const {rotationDiagnosticCode}=await import('../auto-rotation.js');
+ assert.equal(rotationDiagnosticCode(new Error('请先启用 Dream 已核实候选的自动发布')),'ROTATION_PROMOTION_DISABLED');
+ assert.equal(rotationDiagnosticCode(new Error('仅主人身份已核验的私聊会话允许自动轮转')),'ROTATION_OWNER_INVALID');
+ assert.equal(rotationDiagnosticCode(Object.assign(new Error('存在未确认的渠道输入'),{code:'rotation-pending-input'})),'rotation-pending-input');
+ assert.equal(rotationDiagnosticCode(new Error('sensitive random text')),'ROTATION_UNCLASSIFIED');
+});
+
+test('failed native observation returns a fixed rotation-stage diagnostic',async()=>{
+ const h=harness();
+ try{
+  h.ctx.get('sessionQuery').observeSession=async()=>{throw new Error('runtime failure with sensitive text');};
+  let caught;
+  try{await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});}catch(error){caught=error;}
+  assert.ok(caught);
+  const {rotationDiagnosticCode}=await import('../auto-rotation.js');
+  assert.equal(rotationDiagnosticCode(caught),'ROTATION_OBSERVE_FAILED');
+  assert.equal(h.calls,0);assert.equal(h.created,0);
+ }finally{h.close();}
+});
+
+test('native boolean inbox.hasPending=false proceeds through verified Dream',async()=>{
+ const h=harness({inboxPending:false});
+ try{
+  const outcome=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(outcome.rotated,true);assert.equal(h.calls,1);assert.equal(h.switched,1);
+ }finally{h.close();}
+});
+test('native boolean inbox.hasPending=true stops before Dream or rebind',async()=>{
+ const h=harness({inboxPending:true});
+ try{
+  await assert.rejects(rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100}),/待处理消息/);
+  assert.equal(h.calls,0);assert.equal(h.created,0);assert.equal(h.switched,0);
+ }finally{h.close();}
+});
+
+test('legacy callable inbox.hasPending remains compatible',async()=>{
+ const h=harness({inboxPending(){return false;}});
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);
  }finally{h.close();}
 });
