@@ -56,7 +56,7 @@ export function inspectRotation(home,index,config,liveSeq=new Map(),{reason='',r
   const largest=rows.reduce((v,row)=>Math.max(v,row.bytes),0);
   const mostEvents=rows.reduce((v,row)=>Math.max(v,row.events??0),0);
   const note=!ready ? '自动轮转未就绪：'+reason : exceeded.length
-    ? `有 ${exceeded.length} 个历史 Session 达到阈值；仅空闲、主人身份已核验的私聊会话在轮次结束后尝试 Dream 交接与安全切换。`
+  ? `有 ${exceeded.length} 个历史 Session 达到阈值；仅空闲、已绑定且通过主人身份或群聊/线程来源核验的渠道会话，在轮次结束后尝试 Dream 交接与安全切换。`
     : '自动轮转已启用；未发现达到阈值的会话。';
   return {message:note,rotationStatus:note,
     rotationSessionCount:rows.length,rotationExceededCount:exceeded.length,

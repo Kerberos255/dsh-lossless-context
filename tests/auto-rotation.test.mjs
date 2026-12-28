@@ -9,28 +9,42 @@ import {rotationInput,rotateWithVerifiedMemory} from '../auto-rotation.js';
 const sha=s=>createHash('sha256').update(s).digest('hex');
 function harness(overrides={}){
  const cwd=fs.mkdtempSync(path.join(os.tmpdir(),'lcm-automatic-'));
- const session={id:'session-aaaaaaaaaaaa',header:{id:'session-aaaaaaaaaaaa',cwd,agentPreset:'agent'}};
+ const session={id:'session-aaaaaaaaaaaa',header:{id:'session-aaaaaaaaaaaa',cwd,agentPreset:'agent'},
+  requestHeader:()=>({config:{provider:'p',model:'m',maxTokens:100}}),requestContext:()=>({contextWindow:1000})};
  let seq=100,created=0,switched=0,calls=0;
+ const injected=[],renamed=[],archived=[];
  const memorySettings={enabled:true,autoPromote:true,ownerIdentityId:'owner',agentPreset:'agent',workspace:''};
- const core={closed:false, trustedMemorySession:()=>true,
+ let usedSessionApi=0;
+ const core={closed:false,
+  trustedMemorySession:()=>overrides.dmTrusted??true,
+  sharedGroupMemorySession:()=>overrides.groupTrusted??false,
   controller:{async create(req){created++;assert.equal(req.cwd,cwd);assert.equal(req.agentPreset,'agent');}},
-  async rotateTrustedDM(req){switched++;assert.equal(req.expectedSeq,100);assert.equal(req.memoryRunId,'memory-run-1234');assert.match(req.artifactHash,/^[a-f0-9]{64}$/);return{rotated:true,bindings:2,...req};}};
+  async rotateTrustedDM(req){switched++;assert.equal(req.expectedSeq,100);assert.equal(req.memoryRunId,'memory-run-1234');if(req.artifactHash)assert.match(req.artifactHash,/^[a-f0-9]{64}$/);return{rotated:true,bindings:2,...req};},
+  async rotateTrustedSession(req){usedSessionApi++;return this.rotateTrustedDM(req);}};
  const dream={configFile:{value:memorySettings},memory:{
   async run(workspace,kind,{sourceSessionId,draftOnly}){
    calls++;assert.equal(workspace,cwd);assert.equal(kind,'dream');assert.equal(sourceSessionId,session.id);assert.equal(draftOnly,false);
    if(overrides.changedDuringRun)seq++;
-   if(overrides.badArtifact)return{state:'completed',staged:0,promoted:0,artifacts:[]};
+   const counts=overrides.memoryCounts??{};
+   if(overrides.badArtifact)return{state:'completed',staged:1,promoted:0,rejected:0,artifacts:[]};
    const content='verified dream checkpoint\n';fs.writeFileSync(path.join(cwd,'DREAMS.md'),content);
-   return{id:'memory-run-1234',state:'completed',staged:0,promoted:0,rejected:0,artifacts:[{path:'DREAMS.md',hash:sha(content)}]};
+   return{id:'memory-run-1234',state:'completed',staged:counts.staged??0,promoted:counts.promoted??0,rejected:counts.rejected??0,artifacts:overrides.noArtifact?[]:[{path:'DREAMS.md',hash:sha(content)}]};
   }
  }};
  const query={
-  async observeSession(sessionId){return{header:{id:sessionId,cwd,agentPreset:'agent'},projections:{values:{agentPreset:'agent'}},events:[{seq}], [Symbol.dispose](){} };},
+  async observeSession(sessionId){return{header:{id:sessionId,cwd,agentPreset:'agent'},projections:{values:{agentPreset:'agent'}},events:overrides.events??[{seq}], [Symbol.dispose](){} };},
   async listSessions(){return[];}
  };
- const services={channelCore:core,memoryDreaming:dream,sessionQuery:query,sessionProjections:{stateOf(){return'agent';}},agents:{get(){return{status:'idle',inbox:{hasPending:overrides.inboxPending??false}};}}};
- const ctx={get(name){return services[name];}};
- return{cwd,session,ctx,core,dream,get created(){return created;},get switched(){return switched;},get calls(){return calls;},
+  const services={channelCore:core,memoryDreaming:dream,sessionQuery:query,sessionProjections:{stateOf(){return'agent';}},sessionTitle:{get(){return{title:'飞书'};},rename(s,title){renamed.push({sessionId:s.id,title});}},agents:{get(id){return{status:'idle',session:{id},inbox:{hasPending:overrides.inboxPending??false},inject(message){
+    if(overrides.failInject){const error=new Error('inject unavailable');error.code='handoff-target-unavailable';throw error;}
+    injected.push({id,message});
+  }};}}};
+  if(overrides.archiveRegistry)services.workspaceRegistry={async archiveSession(id){
+    if(overrides.archiveRegistry==='fail'){const error=new Error('active work');error.code='WorkspaceActiveSessionError';throw error;}
+    archived.push(id);
+  }};
+  const ctx={get(name){return services[name];}};
+  return{cwd,session,ctx,core,dream,services,injected,renamed,archived,get created(){return created;},get switched(){return switched;},get calls(){return calls;},get usedSessionApi(){return usedSessionApi;},
   close(){fs.rmSync(cwd,{force:true,recursive:true})}};
 }
 test('threshold requires an actual event or compressed file threshold',()=>{
@@ -125,5 +139,138 @@ test('legacy callable inbox.hasPending remains compatible',async()=>{
  try{
   const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
   assert.equal(result.rotated,true);
+ }finally{h.close();}
+});
+
+test('verified group uses the unified rotation path and still requires a committed Dream handoff',async()=>{
+ const h=harness({dmTrusted:true,groupTrusted:true});
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);
+  assert.equal(h.usedSessionApi,1);
+  assert.equal(h.calls,1);assert.equal(h.created,1);assert.equal(h.switched,1);
+ }finally{h.close();}
+});
+
+test('a session trusted by neither owner-DM nor group verification is never rotated',async()=>{
+ const h=harness({dmTrusted:false,groupTrusted:false});
+ try{
+  await assert.rejects(rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100}),/主人身份/);
+  assert.equal(h.calls,0);assert.equal(h.created,0);assert.equal(h.switched,0);assert.equal(h.usedSessionApi,0);
+ }finally{h.close();}
+});
+
+const handoffEvents=[
+ {seq:1,type:'user/message',data:{role:'user',source:{kind:'user'},content:[{type:'text',text:'较早的问题'}]}},
+ {seq:2,type:'assistant/message',data:{message:{role:'assistant',source:{kind:'model'},content:[{type:'text',text:'较早的回答'}]}}},
+ {seq:6,type:'user/message',data:{role:'user',source:{kind:'user'},content:[{type:'text',text:'最近的追问'}]}},
+ {seq:7,type:'assistant/message',data:{message:{role:'assistant',source:{kind:'model'},content:[{type:'reasoning',text:'内部思考'},{type:'text',text:'最近的答复'}]}}},
+ {seq:20,type:'compaction/summary',data:{summary:[{type:'text',text:'<summary>较早对话滚动摘要</summary>'}]}},
+ {seq:100,type:'turn/end',data:{turn:1,reason:{kind:'completed'}}},
+];
+const handoffSettings={retainRatio:0.16,retainTokens:0,modelPoliciesJson:'[]'};
+function addHandoffServices(h){
+ h.services.tokenMeter={estimateMessage:message=>Math.ceil(message.content[0].text.length/4)};
+ h.services.losslessContext={index:{db:{prepare(){return{get(){return{summary:null,summary_seq:20,source_seqs:'[1,2]'};}};}}}};
+}
+
+test('successful rotation injects a bounded, non-waking handoff context into the successor',async()=>{
+ const h=harness({events:handoffEvents});
+ try{
+  addHandoffServices(h);
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100,settings:handoffSettings});
+  assert.equal(result.rotated,true);assert.equal(result.handoff.ok,true);
+  assert.equal(h.injected.length,1);assert.equal(h.injected[0].id,result.next);
+  const message=h.injected[0].message;
+  assert.equal(message.role,'user');assert.equal(message.source.kind,'lossless-context-handoff');assert.equal(message.source.form,'recall');
+  const text=message.content[0].text;
+  assert.match(text,/source_session="session-aaaaaaaaaaaa"/);
+  assert.match(text,/较早对话滚动摘要/);assert.match(text,/最近的追问/);assert.match(text,/最近的答复/);
+  assert.doesNotMatch(text,/较早的问题/);assert.doesNotMatch(text,/内部思考/);
+  assert.equal(result.handoff.budgetTokens,144);assert.equal(result.handoff.rawMessages,2);
+ }finally{h.close();}
+});
+
+test('handoff injection failure is reported but does not roll back an already committed rotation',async()=>{
+ const h=harness({events:handoffEvents,failInject:true});
+ try{
+  addHandoffServices(h);
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100,settings:handoffSettings});
+  assert.equal(result.rotated,true);assert.equal(result.handoff.ok,false);assert.equal(result.handoff.code,'handoff-target-unavailable');
+  assert.equal(h.switched,1);assert.equal(h.injected.length,0);
+ }finally{h.close();}
+});
+
+test('failed rotation never injects handoff context into the unused successor session',async()=>{
+ const h=harness({events:handoffEvents});
+ try{
+  addHandoffServices(h);
+  h.core.rotateTrustedDM=async()=>{throw new Error('模拟切换失败');};
+  await assert.rejects(rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100,settings:handoffSettings}),/模拟切换失败/);
+  assert.equal(h.injected.length,0);
+  assert.equal(h.renamed.length,0);
+ }finally{h.close();}
+});
+
+test('successful rotation inherits the previous session title into the successor',async()=>{
+ const h=harness();
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);
+  assert.deepEqual(h.renamed,[{sessionId:result.next,title:'飞书'}]);
+  assert.equal(h.calls,1);assert.equal(h.switched,1);
+ }finally{h.close();}
+});
+
+test('title inheritance failure is non-fatal and never rolls back the committed rotation',async()=>{
+ const h=harness();
+ try{
+  h.services.sessionTitle.rename=()=>{throw new Error('title store unavailable');};
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);assert.equal(h.switched,1);
+  assert.equal(h.renamed.length,0);
+  }finally{h.close();}
+});
+
+test('successful DM rotation archives the previous session after the switch',async()=>{
+ const h=harness({archiveRegistry:true});
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);assert.deepEqual(result.archived,{ok:true});
+  assert.deepEqual(h.archived,['session-aaaaaaaaaaaa']);
+  assert.equal(h.switched,1);
+ }finally{h.close();}
+});
+
+test('archive refusal (for example active work) is reported without undoing the rotation',async()=>{
+ const h=harness({archiveRegistry:'fail'});
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);assert.deepEqual(result.archived,{ok:false,code:'WorkspaceActiveSessionError'});
+  assert.equal(h.switched,1);assert.equal(h.archived.length,0);
+  }finally{h.close();}
+});
+
+test('rotation proceeds when Dream leaves pending or rejected candidates without losing them',async()=>{
+ const h=harness({memoryCounts:{staged:1,promoted:0,rejected:2}});
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);assert.equal(h.switched,1);assert.equal(h.calls,1);
+ }finally{h.close();}
+});
+
+test('rotation proceeds when a completed Dream run records no memory change and writes no artifact',async()=>{
+ const h=harness({noArtifact:true});
+ try{
+  const result=await rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100});
+  assert.equal(result.rotated,true);assert.equal(h.switched,1);assert.equal(h.calls,1);
+ }finally{h.close();}
+});
+
+test('a zero-artifact Dream run that claims memory changes is still rejected',async()=>{
+ const h=harness({noArtifact:true,memoryCounts:{staged:1,promoted:0,rejected:0}});
+ try{
+  await assert.rejects(rotateWithVerifiedMemory({ctx:h.ctx,session:h.session,expectedSeq:100}),/没有可核验的 Dream 交接文件/);
+  assert.equal(h.switched,0);assert.equal(h.created,0);
  }finally{h.close();}
 });

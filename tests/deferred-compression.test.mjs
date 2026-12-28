@@ -35,17 +35,19 @@ test('completed turn starts one idle compaction only after exceeding the routine
  const value={...defaults,compressionTiming:'after-turn',thresholdRatio:0.5};
  const engine=Object.create(LosslessCompaction.prototype);
  engine.config=nativeConfig(value);
- let tokens=1000,compacted=0,requestedRetention=null;
+ let tokens=1000,compacted=0,compactArgs=null;
  engine.settings={configFile:{value},tasks:new Set()};
  engine.ctx={llm:{resolveModelInfo:async()=>({context:{contextWindow:131072},defaultMaxTokens:4096})},tokenMeter:{measure:()=>({totalTokens:tokens})}};
- engine.compactNow=async(_agent,_signal,_command,retained)=>{requestedRetention=retained;compacted++;return {shadowedSeqs:[1,2]};};
+ engine.compactNow=async(...args)=>{compactArgs=args;compacted++;return {shadowedSeqs:[1,2]};};
  engine.diagnostics=()=>{};
  await engine.runPostTurn(agent,new AbortController().signal);
  assert.equal(compacted,0);
  tokens=75000;
  await engine.runPostTurn(agent,new AbortController().signal);
  assert.equal(compacted,1);
- assert.equal(requestedRetention,Math.floor((131072-4096)*0.16));
+ assert.equal(compactArgs.length,2,'retention is carried by the official 0.4 policy, not a fourth compactNow argument');
+ assert.equal(engine.config.retainTail,true);
+ assert.equal(retainedTailTokens({window:131072,output:4096,config:engine.config}),Math.floor((131072-4096)*0.16));
  assert.equal(engine.postTurnStatus,'任务结束后已完成压缩');
  agent.status='working';
  await engine.runPostTurn(agent,new AbortController().signal);
@@ -126,17 +128,14 @@ test('idle and in-turn compaction share the same tail retention policy',()=>{
  assert.throws(()=>retainedTailTokens({window,output,config:{retainTokens:-1}}),RangeError);
 });
 
-test('native idle compaction respects retained tail and avoids opening a transaction when no safe prefix remains',async()=>{
- const engine=Object.create(LosslessCompaction.prototype);
- let appendCount=0,flushCount=0;
- engine.ctx={tokenMeter:{measure:()=>({nodes:[{seq:1,tokens:15},{seq:2,tokens:60},{seq:3,tokens:40}],totalTokens:115})},sessions:{flush:async()=>{flushCount++;}}};
- const session={id:'idle-test',surface:{nodes:[1,2,3]},eventAt:seq=>({seq,type:seq===1?'system/message':seq===2?'user/message':'assistant/message'}),append:()=>{appendCount++;throw Error('unexpected native compaction transaction')}};
- const agent={session,runMaintenance:callback=>callback(new AbortController().signal)};
- const result=await engine.compactNow(agent,new AbortController().signal,undefined,100);
- assert.equal(result,null);
- assert.equal(appendCount,0);
- assert.equal(flushCount,0);
- await assert.rejects(engine.compactNow(agent,new AbortController().signal,undefined,-1),RangeError);
+test('native config enables official retainTail and carries per-model retention policy without removed keys',()=>{
+ const value={...defaults,retainRatio:0.16,retainTokens:0,modelPoliciesJson:JSON.stringify([{provider:'p',model:'m',retainTokens:100,compressionTimeoutMs:45000}])};
+ const native=nativeConfig(value);
+ assert.equal(native.retainTail,true);
+ assert.equal(native.retainRatio,0.16);
+ assert.equal('compactionRetries' in native,false);
+ assert.equal(native.modelPolicies[0].retainTokens,100);
+ assert.equal('compressionTimeoutMs' in native.modelPolicies[0],false,'LCM-only timeout keys are not forwarded to DSH');
 });
 
 test('a huge model maximum output does not make a 1M context emergency start at 51.7%',()=>{

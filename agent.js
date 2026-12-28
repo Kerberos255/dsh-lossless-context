@@ -1,14 +1,35 @@
-import { BasicCompactionEngine } from './native/basic-compaction-rc2.js';
+import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic';
 import { toolPairingBalancedBefore, toolPairingBalancedAfter } from '@deepseek-ai/dsh-compaction';
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { nativeConfig } from './config.js';
 import { externalizeLargeBlocks,leafPlan,summaryBudget,summaryEnvelope,summaryText } from './planner.js';
 import { installRecall } from './recall.js';
-import { summarizeComplete } from './summarizer.js';
+import { summarizeComplete,summarizeOnce } from './summarizer.js';
 import { warmBudget,scopedNativeConfig,deferredPressureBudget,retainedTailTokens } from './pressure.js';
 import { mapBounded } from './parallel-map.js';
+
+/** Close compaction markers orphaned by an interrupted process so DSH 0.4's durable lock can be released. */
+export function orphanedCompactions(session){
+ const open=new Map();const total=Number.isInteger(session?.seq)?session.seq:0;
+ for(let seq=0;seq<total;seq++){
+  let event;try{event=session.eventAt(seq);}catch{continue;}
+  if(event?.type==='compaction/start'&&typeof event.data?.compactionId==='string')open.set(event.data.compactionId,event.data);
+  else if(event?.type==='compaction/end'){
+   if(typeof event.data?.compactionId==='string')open.delete(event.data.compactionId);
+   else{const last=[...open.keys()].at(-1);if(last)open.delete(last);}
+  }
+ }
+ return [...open.values()];
+}
+export function recoverOrphanedCompactions(session){
+ const open=orphanedCompactions(session);
+ for(const data of open){
+  session.append('compaction/end',{compactionId:data.compactionId,...(data.sourceCommandId===undefined?{}:{sourceCommandId:data.sourceCommandId}),turn:data.turn??null});
+ }
+ return open.length;
+}
 
 /** Preserve safe failure codes without persisting model output or provider messages. */
 export function summaryFailureCode(error){
@@ -98,6 +119,8 @@ export default class LosslessCompaction extends BasicCompactionEngine {
  async compactIfNeeded(agent,trigger,signal){
   const value=this.settings?.configFile.value;
   if(value?.enabled&&value.automatic===false)return null;
+  const recovered=recoverOrphanedCompactions(agent.session);
+  if(recovered)this.diagnostics('compression.orphan-lock-recovered','warn',{count:recovered});
   if(trigger!=='pressure'||(value?.headroomMode!=='auto'&&value?.compressionTiming!=='after-turn'))return super.compactIfNeeded(agent,trigger,signal);
   const target=agent.session.requestHeader()?.config??agent.options;
   if(!target?.provider||!target?.model)return super.compactIfNeeded(agent,trigger,signal);
@@ -173,8 +196,13 @@ export default class LosslessCompaction extends BasicCompactionEngine {
     // Native maintenance cancellation on new work is handled by the next turn/end.
     return;
    }
-   const code=String(error?.code||error?.name||'UNKNOWN').slice(0,64);
-   if(code.toLowerCase()==='busy'){
+   const rawCode=String(error?.code||error?.name||'UNKNOWN').slice(0,64);
+   const safeCode=/^(?:[A-Z][A-Z0-9_]{1,31}|[a-z]+(?:-[a-z]+){0,2})$/.test(rawCode)?rawCode:'COMPRESSION_FAILED';
+   try{
+    const home=this.ctx.dshHomePath?.();
+    if(home){const folder=path.join(home,'lossless-context');mkdirSync(folder,{recursive:true});appendFileSync(path.join(folder,'compression-errors.log'),JSON.stringify({at:new Date().toISOString(),name:error?.name,code:error?.code,phase:agent?.phase?.kind,message:String(error?.message??error).slice(0,1200),stack:String(error?.stack??'').split('\n').slice(0,6).join('\n').slice(0,1800)})+'\n','utf8');}
+   }catch{}
+   if(rawCode.toLowerCase()==='busy'||/already has active work|compaction already in progress|requires an idle agent/i.test(String(error?.message??''))){
     const attempts=(this.postTurnBusyRetries.get(id)??0)+1;
     this.postTurnBusyRetries.set(id,attempts);
     const backoff=Math.min(500*Math.pow(2,Math.min(attempts-1,4)),8000);
@@ -186,8 +214,8 @@ export default class LosslessCompaction extends BasicCompactionEngine {
     return;
    }
    this.postTurnBusyRetries.delete(id);this.postTurnRetryAt.delete(id);
-   this.postTurnStatus='后台压缩失败：'+code;
-   this.diagnostics('compression.deferred-failed','error',{code});
+   this.postTurnStatus='后台压缩失败：'+rawCode;
+   this.diagnostics('compression.deferred-failed','error',{code:safeCode});
   }).finally(()=>{
    owner?.tasks.delete(task);
    if(this.postTurnTask===task)this.postTurnTask=null;
@@ -211,9 +239,16 @@ export default class LosslessCompaction extends BasicCompactionEngine {
   const budget=deferredPressureBudget({window:info.context.contextWindow,output:target.maxTokens??info.defaultMaxTokens??0,thresholdRatio:this.config.thresholdRatio,headroomTokens:value.headroomTokens,headroomMode:value.headroomMode,override});
   if(this.ctx.tokenMeter.measure(agent.session).totalTokens<budget.threshold){this.postTurnStatus='尚未达到任务后压缩阈值';return 'below-threshold';}
   signal.throwIfAborted();
-  const retainTokens=retainedTailTokens({window:info.context.contextWindow,output:target.maxTokens??info.defaultMaxTokens??0,config:this.config,override});
+  const recovered=recoverOrphanedCompactions(agent.session);
+  if(recovered){
+   this.diagnostics('compression.orphan-lock-recovered','warn',{count:recovered});
+   try{await this.ctx.sessions?.flush?.(agent.session);}catch{}
+  }
+  if(agent.phase?.kind&&agent.phase.kind!=='idle'){
+   const error=new Error('agent maintenance busy');error.code='busy';throw error;
+  }
   this.postTurnStatus='任务结束后正在压缩';
-  const started=performance.now(),result=await this.compactNow(agent,signal,undefined,retainTokens);
+  const started=performance.now(),result=await this.compactNow(agent,signal);
   if(result){this.postTurnStatus='任务结束后已完成压缩';this.diagnostics('compression.deferred-completed','info',{durationMs:Math.round(performance.now()-started)});}
   else this.postTurnStatus='没有可安全压缩的完整片段';
  }
@@ -301,7 +336,7 @@ export default class LosslessCompaction extends BasicCompactionEngine {
  cacheKey(input,agent,kind='leaf'){
   const value=this.settings?.configFile.value;
   // Domain-separate leaves and condensed nodes, and bind every summary-shaping policy.
-  const policy={...this.config,headroomTokens:0,kind,leafTargetTokens:value?.leafTargetTokens??2400,condensedTargetTokens:value?.condensedTargetTokens??2000,summaryGuidance:value?.summaryGuidance??'',summaryRetryMaxTokens:value?.summaryRetryMaxTokens??32768};
+  const policy={...this.config,headroomTokens:0,kind,leafTargetTokens:value?.leafTargetTokens??2400,condensedTargetTokens:value?.condensedTargetTokens??2000,summaryGuidance:value?.summaryGuidance??'',summaryMaxTokens:value?.summaryMaxTokens??0,summaryRetryMaxTokens:value?.summaryRetryMaxTokens??0};
   return createHash('sha256').update(JSON.stringify(['lcm-complete-summary-v2',agent.session.id,agent.session.requestHeader()?.config??agent.options,policy,input])).digest('hex');
  }
  cached(key,sessionId){
@@ -320,7 +355,7 @@ export default class LosslessCompaction extends BasicCompactionEngine {
   try{this.settings?.index?.cachePut(sessionId,key,result,source);}
   catch(error){this.diagnostics('cache.persist-failed','warn',{code:String(error?.code??error?.name??'UNKNOWN').slice(0,64)});}
  }
- completeSummary(input,agent,signal,value,onTruncated,kind){return summarizeComplete(BasicCompactionEngine.prototype.summarize,this.ctx,this.config,input,agent,signal,{...value,kind:kind??'leaf',summaryGuidance:value.summaryGuidance,compressionTimeoutMs:value.compressionTimeoutMs,compressionMaxRetries:value.compressionMaxRetries,onTruncated,onTimeout:info=>this.ctx.get('pluginDiagnostics')?.record('dsh-lossless-context','warn','compression.timeout',info),onTransient:info=>this.ctx.get('pluginDiagnostics')?.record('dsh-lossless-context','warn','compression.transport-retry',info)});}
+ completeSummary(input,agent,signal,value,onTruncated,kind){return summarizeComplete(summarizeOnce,this.ctx,this.config,input,agent,signal,{...value,kind:kind??'leaf',summaryGuidance:value.summaryGuidance,compressionTimeoutMs:value.compressionTimeoutMs,compressionMaxRetries:value.compressionMaxRetries,onTruncated,onTimeout:info=>this.ctx.get('pluginDiagnostics')?.record('dsh-lossless-context','warn','compression.timeout',info),onTransient:info=>this.ctx.get('pluginDiagnostics')?.record('dsh-lossless-context','warn','compression.transport-retry',info)});}
  summarize(input,agent,signal){
   const settings=this.settings,value=settings?.configFile.value;
   if(!settings?.index||!value.enabled)return super.summarize(input,agent,signal);
@@ -358,10 +393,14 @@ export default class LosslessCompaction extends BasicCompactionEngine {
   const provider=(override.summarizationProvider??this.config.summarizationProvider)||routed.provider,model=(override.summarizationModel??this.config.summarizationModel)||routed.model;
   const info=await this.ctx.llm.resolveModelInfo(provider,model,signal),system=input.messages[0]?.role==='system'?input.messages[0]:null;
   const overhead=(system?this.ctx.tokenMeter.estimateMessage(system):0)+Math.ceil(JSON.stringify(input.tools??[]).length/3)+2000;
-  const initial=override.maxTokens??this.config.maxTokens,window=info.context?.contextWindow;
-  const requested=value.summaryRetries?Math.max(initial,Math.min(value.summaryRetryMaxTokens,Math.floor(window/4))):initial;
+  const modelCap=Number.isSafeInteger(info.maxTokens)&&info.maxTokens>0?info.maxTokens
+   :Number.isSafeInteger(info.context?.maxOutputTokens)?info.context.maxOutputTokens
+   :Number.isSafeInteger(info.defaultMaxTokens)&&info.defaultMaxTokens>0?info.defaultMaxTokens:Infinity;
+  const initial=override.maxTokens??(value.summaryMaxTokens>0?value.summaryMaxTokens:modelCap),window=info.context?.contextWindow;
+  const retryCap=value.summaryRetryMaxTokens>0?value.summaryRetryMaxTokens:modelCap;
+  const requested=value.summaryRetries?Math.max(initial,Math.min(retryCap,Math.floor(window/4))):initial;
   const afterOverhead=window-overhead-Math.min(4096,Math.ceil(window*0.1));
-  const reserve=Math.floor(Math.min(requested,info.context?.maxOutputTokens??Infinity,afterOverhead/2));
+  const reserve=Math.floor(Math.min(requested,afterOverhead/2));
   if(reserve<128)throw new Error('lcm-summary-model-budget-too-small');
   const {available}=summaryBudget(info,reserve,overhead);
   const plan=leafPlan(input,this.ctx.tokenMeter,Math.min(value.leafChunkTokens,available));

@@ -9,12 +9,13 @@ import LosslessCompaction from '../agent.js';
 import { readShared, skipWithoutShared } from './shared-settings.mjs';
 const config=schema.defaults;
 const sizes=[65536,131072,1048576];
-test('backward compatible configs enable auto headroom without clobbering saved 16k output',()=>{
+test('backward compatible configs enable auto headroom and preserve explicit output limits',()=>{
  const previous={...config,summaryMaxTokens:16384,summaryRetryMaxTokens:32768};
  delete previous.headroomMode;
  const parsed=schema.validate(previous);
  assert.equal(parsed.headroomMode,'auto');assert.equal(parsed.summaryMaxTokens,16384);
- assert.equal(schema.defaults.summaryMaxTokens,16384);
+ assert.equal(schema.defaults.summaryMaxTokens,0);
+ assert.equal(schema.defaults.summaryRetryMaxTokens,0);
  assert.equal(schema.defaults.deferredRatio,0.75);
  assert.throws(()=>schema.validate({...parsed,headroomMode:'arbitrary'}));
 });
@@ -124,8 +125,8 @@ test('client and example expose actual native defaults and status details',{skip
  for(const key of ['headroomMode','headroomTokens','warmStatus','warmBudgetStatus','warmFailure'])assert(keys.has(key),key);
  const example=JSON.parse(fs.readFileSync(new URL('../config.example.json',import.meta.url),'utf8'));
  assert.equal(example.headroomMode,'auto');
- assert.equal(example.summaryMaxTokens,16384);
- assert.equal(example.summaryRetryMaxTokens,32768);
+ assert.equal(example.summaryMaxTokens,0);
+ assert.equal(example.summaryRetryMaxTokens,0);
  assert.equal(example.deferredRatio,.75);
  const client=fs.readFileSync(new URL('../client.js',import.meta.url),'utf8');
  assert(client.includes('warmBudgetStatus'));
