@@ -12,19 +12,36 @@ function fakeSession(initial){
  };
 }
 
-test('orphaned compaction starts are closed with matching ids and preserved turn ownership',()=>{
+test('a session/end-seed closes an open compaction without synthesizing an end marker',()=>{
  const session=fakeSession([
   {type:'compaction/start',data:{compactionId:'old',turn:null}},
   {type:'compaction/end',data:{compactionId:'old',turn:null}},
   {type:'compaction/start',data:{compactionId:'a',turn:null}},
+  {type:'session/end-seed',data:{}},
   {type:'compaction/start',data:{compactionId:'b',sourceCommandId:'cmd-1',turn:3}},
+  {type:'session/end-seed',data:{}},
  ]);
- assert.deepEqual(orphanedCompactions(session).map(row=>row.compactionId),['a','b']);
- assert.equal(recoverOrphanedCompactions(session),2);
- assert.deepEqual(session.events.slice(-2).map(event=>[event.type,event.data]),[
-  ['compaction/end',{compactionId:'a',turn:null}],
-  ['compaction/end',{compactionId:'b',sourceCommandId:'cmd-1',turn:3}],
+ const before=structuredClone(session.events);
+ assert.deepEqual(orphanedCompactions(session),[]);
+ assert.equal(recoverOrphanedCompactions(session),0);
+ assert.deepEqual(session.events,before);
+});
+
+test('a genuinely open compaction is closed with an error end preserving ids and turn ownership',()=>{
+ const session=fakeSession([
+  {type:'compaction/start',data:{compactionId:'old',turn:null}},
+  {type:'session/end-seed',data:{}},
+  {type:'compaction/start',data:{compactionId:'open',sourceCommandId:'cmd-1',turn:3}},
  ]);
+ assert.deepEqual(orphanedCompactions(session).map(row=>row.compactionId),['open']);
+ assert.equal(recoverOrphanedCompactions(session),1);
+ const end=session.events.at(-1);
+ assert.equal(end.type,'compaction/end');
+ assert.equal(end.data.compactionId,'open');
+ assert.equal(end.data.sourceCommandId,'cmd-1');
+ assert.equal(end.data.turn,3);
+ assert.equal(typeof end.data.error,'string');
+ assert.ok(end.data.error.length>0);
  assert.deepEqual(orphanedCompactions(session),[]);
  assert.equal(recoverOrphanedCompactions(session),0);
 });

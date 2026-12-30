@@ -10,23 +10,31 @@ import { summarizeComplete,summarizeOnce } from './summarizer.js';
 import { warmBudget,scopedNativeConfig,deferredPressureBudget,retainedTailTokens } from './pressure.js';
 import { mapBounded } from './parallel-map.js';
 
-/** Close compaction markers orphaned by an interrupted process so DSH 0.4's durable lock can be released. */
+/**
+ * Close compaction markers orphaned by an interrupted process so DSH 0.4's durable lock can be released.
+ * Mirror the V4 lifecycle: `session/end-seed` closes any open marker and only the last
+ * open compaction can still be waiting for its `compaction/end`.
+ */
 export function orphanedCompactions(session){
- const open=new Map();const total=Number.isInteger(session?.seq)?session.seq:0;
+ let open=null;const total=Number.isInteger(session?.seq)?session.seq:0;
  for(let seq=0;seq<total;seq++){
   let event;try{event=session.eventAt(seq);}catch{continue;}
-  if(event?.type==='compaction/start'&&typeof event.data?.compactionId==='string')open.set(event.data.compactionId,event.data);
-  else if(event?.type==='compaction/end'){
-   if(typeof event.data?.compactionId==='string')open.delete(event.data.compactionId);
-   else{const last=[...open.keys()].at(-1);if(last)open.delete(last);}
+  if(event?.type==='session/end-seed')open=null;
+  else if(event?.type==='compaction/start'&&typeof event.data?.compactionId==='string')open=event.data;
+  else if(event?.type==='compaction/end'&&open){
+   if(typeof event.data?.compactionId==='string'){
+    if(event.data.compactionId===open.compactionId)open=null;
+   }else open=null;
   }
  }
- return [...open.values()];
+ return open?[open]:[];
 }
 export function recoverOrphanedCompactions(session){
  const open=orphanedCompactions(session);
  for(const data of open){
-  session.append('compaction/end',{compactionId:data.compactionId,...(data.sourceCommandId===undefined?{}:{sourceCommandId:data.sourceCommandId}),turn:data.turn??null});
+  // DSH V4 only accepts a successful compaction/end after a committed summary. A
+  // synthetic end for an interrupted compaction therefore has to carry an error.
+  session.append('compaction/end',{compactionId:data.compactionId,...(data.sourceCommandId===undefined?{}:{sourceCommandId:data.sourceCommandId}),turn:data.turn??null,error:'compaction interrupted before completion; closed during recovery'});
  }
  return open.length;
 }

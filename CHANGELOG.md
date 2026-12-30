@@ -10,6 +10,11 @@ Historical behavior notes moved out of README so the entry points do not need ed
 
 See Git history for exact versions and commits. For current configuration, read [README.md](README.md) / [简体中文](README.zh-CN.md).
 
+## 0.1.51 · faithful orphan-compaction recovery
+- Match DSH 0.4's V4 compaction lifecycle: a `session/end-seed` closes any open compaction, so historical markers already released by a seed are never re-closed.
+- A synthetic `compaction/end` for a genuinely open compaction now carries an `error` field (successful ends require a committed summary) and preserves `sourceCommandId` and turn ownership.
+- Covered by regressions for seed-closed starts, genuinely open compaction recovery and already-closed compaction.
+
 ## Unreleased · project/task memory and editable prompts
  
 ## 0.1.39 · idle prewarm scheduler handoff
